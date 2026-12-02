@@ -64,18 +64,14 @@
   <script type="text/babel">
     const { useState, useEffect, useRef } = React;
 
-    // ⚠️ URL de la implementación de Apps Script (sin "/u/3/"). Si creas una implementación nueva, cámbiala aquí.
-    const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbxiEjQ0xG31h8kowtqg1SgkE0nYqn1UHmkz12ba72oGmtp_Re_LVRQWvicNNPenzVEh9A/exec";
+    const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwMfm9Fk2v6Q-ysnlB9VLmYukU1F_7sSk1cDL-LsapnhAAK-3WAVKMQoG8u1AmfEZG5eg/exec";
     const REFRESH_MS = 60000;
-
-    // Credenciales de la sesión activa: se envían al servidor en cada petición para que filtre y autorice.
-    let CURRENT_AUTH = null;
 
     async function cloudRequest(payload) {
       const res = await fetch(APPS_SCRIPT_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ ...payload, auth: CURRENT_AUTH })
+        body: JSON.stringify(payload)
       });
       const raw = await res.text();
       let data;
@@ -101,6 +97,13 @@
       return data;
     }
 
+    function normalizeText(str) {
+      return String(str || '')
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "");
+    }
+
     function App() {
       const [showSplash, setShowSplash] = useState(true);
       const [projects, setProjects] = useState([]);
@@ -118,7 +121,6 @@
       const [isLoading, setIsLoading] = useState(false);
 
       const [syncState, setSyncState] = useState('loading');
-      const [syncError, setSyncError] = useState('');
       const [lastSync, setLastSync] = useState(null);
       const busyRef = useRef(false);
 
@@ -151,14 +153,24 @@
       const [eventTitle, setEventTitle] = useState('');
       const [eventDate, setEventDate] = useState('');
       const [eventTime, setEventTime] = useState('');
-      const [eventType, setEventType] = useState('reunion');
-      const [eventEndTime, setEventEndTime] = useState('');
-      const [eventRepeat, setEventRepeat] = useState(24);
-      const [eventPublic, setEventPublic] = useState(false);
-      const [eventRecipients, setEventRecipients] = useState([]);
-      const [users, setUsers] = useState([]);
 
       const [currentDate, setCurrentDate] = useState(new Date());
+
+      // Estado del Avatar Asistente / Buscador flotante (Inferior derecha)
+      const [isAssistantOpen, setIsAssistantOpen] = useState(false);
+      const [assistantQuery, setAssistantQuery] = useState('');
+      const [avatarImgError, setAvatarImgError] = useState(false);
+      const [assistantMessages, setAssistantMessages] = useState([
+        {
+          sender: 'bot',
+          text: '¡Hola! Soy tu asistente de Turismo 360. Pregúntame sobre el estado general, pendientes demorados, reuniones o escribe una palabra clave para buscar en la página.',
+          projects: [],
+          events: [],
+          sites: [],
+          filterKeyword: ''
+        }
+      ]);
+      const chatBottomRef = useRef(null);
 
       const showToast = (message, type = 'error') => {
         setToast({ message, type });
@@ -172,26 +184,37 @@
       }, []);
 
       useEffect(() => {
-        const onKey = (e) => { if (e.key === 'Escape') setSelectedProject(null); };
+        const onKey = (e) => {
+          if (e.key === 'Escape') {
+            setSelectedProject(null);
+            setIsAssistantOpen(false);
+          }
+        };
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
       }, []);
+
+      useEffect(() => {
+        if (isAssistantOpen && chatBottomRef.current) {
+          chatBottomRef.current.scrollIntoView({ behavior: 'smooth' });
+        }
+      }, [assistantMessages, isAssistantOpen]);
 
       const loadFromCloud = async (silent = false) => {
         if (busyRef.current) return;
         if (!silent) setSyncState('loading');
         try {
-          const data = CURRENT_AUTH ? await cloudRequest({ action: 'load' }) : await cloudLoad();
-          setProjects(data.projects || []);
-          setEvents(data.events || []);
-          setUsers(data.users || []);
-          setInfrastructure(data.infrastructure || []);
+          const data = await cloudLoad();
+          if (data.projects) setProjects(data.projects);
+          else setProjects([]);
+          if (data.events) setEvents(data.events);
+          else setEvents([]);
+          if (data.infrastructure) setInfrastructure(data.infrastructure);
+          else setInfrastructure([]);
           setSyncState('ok');
-          setSyncError('');
           setLastSync(new Date());
         } catch (error) {
           console.error("Error al leer:", error);
-          setSyncError(error.message || 'Error desconocido');
           setSyncState('error');
         }
       };
@@ -207,28 +230,20 @@
         setIsLoading(true);
         try {
           const data = await cloudRequest({ action: 'login', user: loginUser, pass: loginPass });
-          const user = { ...data.user, role: String(data.user.role || 'user').toLowerCase().trim() };
-          CURRENT_AUTH = { user: loginUser, pass: loginPass };
-          setCurrentUser(user);
+          setCurrentUser(data.user);
           setAuthError('');
-          loadFromCloud(true);
           setLoginUser('');
           setLoginPass('');
-          showToast('Bienvenido ' + user.name, 'success');
+          showToast('Bienvenido ' + data.user.name, 'success');
         } catch (error) {
-          setAuthError(error.message && error.message.indexOf('contraseña') === -1
-            ? 'Error de conexión: ' + error.message
-            : 'Usuario o contraseña incorrectos.');
+          setAuthError('Usuario o contraseña incorrectos.');
         } finally {
           setIsLoading(false);
         }
       };
 
       const handleLogout = () => {
-        CURRENT_AUTH = null;
         setCurrentUser(null);
-        setProjects([]);
-        loadFromCloud(true);
         setIsAdminOpen(false);
         resetForm();
       };
@@ -278,10 +293,6 @@
       const handleSaveProject = async (e) => {
         e.preventDefault();
         if (!title.trim()) return;
-        if (editId && !isOwnerOrAdmin) {
-          showToast('Solo el creador puede modificar este pendiente.', 'error');
-          return;
-        }
 
         const finalUpdates = [...updatesList];
         if (newUpdateText.trim()) {
@@ -310,16 +321,12 @@
         busyRef.current = true;
         setIsLoading(true);
         try {
-          const data = await cloudRequest({ action: 'saveProject', sessionUser: currentUser, project: payload, isNew: !editId });
+          const data = await cloudRequest({ action: 'saveProject', sessionUser: currentUser, project: payload });
           const saved = data.project || payload;
           setProjects(prev => editId ? prev.map(p => p.id === editId ? { ...saved, createdBy: editOwner || currentUser.username } : p) : [...prev, { ...saved, createdBy: currentUser.username }]);
           if (selectedProject?.id === saved.id) setSelectedProject(saved);
           resetForm();
-          if (data.warning) {
-            showToast('Pendiente guardado, pero no se pudo crear la carpeta de Drive: ' + data.warning, 'error');
-          } else {
-            showToast(editId ? 'Pendiente actualizado.' : 'Pendiente anexado (carpeta de Drive lista).', 'success');
-          }
+          showToast(editId ? 'Pendiente actualizado.' : 'Pendiente anexado.', 'success');
         } catch (error) {
           showToast("Error al guardar: " + error.message, 'error');
         } finally {
@@ -378,44 +385,17 @@
       const handleSaveEvent = async (e) => {
         e.preventDefault();
         if (!eventTitle || !eventDate) return;
-        if (!eventTime) {
-          showToast('Indica la hora ' + (eventType === 'alerta' ? 'límite de la alerta.' : 'de inicio de la reunión.'), 'error');
-          return;
-        }
-        if (eventType === 'reunion' && (!eventEndTime || eventEndTime <= eventTime)) {
-          showToast('La hora de fin debe ser posterior a la hora de inicio.', 'error');
-          return;
-        }
-        const newEv = {
-          id: String(Date.now()),
-          title: eventTitle,
-          date: eventDate,
-          time: eventTime,
-          type: eventType,
-          endTime: eventType === 'reunion' ? eventEndTime : '',
-          repeatHours: eventType === 'alerta' ? Number(eventRepeat) : 0,
-          isPublic: Boolean(eventPublic),
-          recipients: eventRecipients
-        };
+        const newEv = { id: String(Date.now()), title: eventTitle, date: eventDate, time: eventTime || 'Todo el día' };
 
         busyRef.current = true;
         setIsLoading(true);
         try {
-          const evData = await cloudRequest({ action: 'saveEvent', sessionUser: currentUser, event: newEv });
-          setEvents(prev => [...prev, { ...newEv, createdBy: currentUser.username, ...(evData.event || {}) }]);
+          await cloudRequest({ action: 'saveEvent', sessionUser: currentUser, event: newEv });
+          setEvents(prev => [...prev, { ...newEv, createdBy: currentUser.username }]);
           setEventTitle('');
           setEventDate('');
           setEventTime('');
-          setEventEndTime('');
-          setEventRepeat(24);
-          setEventPublic(false);
-          setEventRecipients([]);
-          const kindLabel = newEv.type === 'alerta' ? 'Alerta creada' : 'Reunión programada';
-          if (evData.warning) {
-            showToast(kindLabel + '. Correos enviados: ' + (evData.notified || 0) + '. Aviso: ' + evData.warning, 'error');
-          } else {
-            showToast(kindLabel + '. Correos enviados: ' + (evData.notified || 0) + '.', 'success');
-          }
+          showToast('Reunión programada.', 'success');
         } catch (error) {
           showToast("Error al guardar reunión: " + error.message, 'error');
         } finally {
@@ -425,13 +405,11 @@
       };
 
       const handleDeleteEvent = async (id) => {
-        if (!window.confirm('¿Eliminar este evento? Se enviará un correo de cancelación a los notificados.')) return;
         busyRef.current = true;
         setIsLoading(true);
         try {
           await cloudRequest({ action: 'deleteEvent', sessionUser: currentUser, id });
           setEvents(prev => prev.filter(ev => ev.id !== id));
-          showToast('Evento eliminado.', 'success');
         } catch (error) {
           showToast("Error al eliminar reunión: " + error.message, 'error');
         } finally {
@@ -467,11 +445,10 @@
       const prevMonth = () => setCurrentDate(new Date(year, month - 1, 1));
       const nextMonth = () => setCurrentDate(new Date(year, month + 1, 1));
 
-      // PRIVACIDAD: el ADMIN ve todo; los demás ven los suyos y solo los PÚBLICOS de otros
+      // FILTRADO DE PRIVACIDAD: El usuario ve todos sus pendientes y solo los PÚBLICOS de los demás
       const visibleProjects = projects.filter(p => {
-        const isAdminUser = false; // el admin NO ve pendientes privados ajenos
         const isOwner = currentUser && (p.createdBy || 'admin').toLowerCase() === currentUser.username.toLowerCase();
-        return isAdminUser || isOwner || Boolean(p.isPublic);
+        return isOwner || Boolean(p.isPublic);
       });
 
       const totalProjectsCount = visibleProjects.length;
@@ -505,6 +482,96 @@
       const uniqueUsers = Array.from(new Set(sortedAndFilteredProjects.map(p => p.createdBy || 'admin')));
       const sortedEvents = [...events].sort((a, b) => String(a.date).localeCompare(String(b.date)));
       const lastSyncText = lastSync ? lastSync.toLocaleTimeString('es-MX', { hour: '2-digit', minute: '2-digit' }) : '';
+
+      // LÓGICA DE RESPUESTA Y BÚSQUEDA DEL AVATAR ASISTENTE
+      const processAssistantQuery = (rawQuestion) => {
+        const cleanRaw = String(rawQuestion || '').trim();
+        if (!cleanRaw) return;
+
+        const q = normalizeText(cleanRaw);
+        let replyText = '';
+        let matchedProjects = [];
+        let matchedEvents = [];
+        let matchedSites = [];
+        let filterKeyword = '';
+
+        if (q.includes('resumen') || q.includes('estadistica') || q.includes('salud') || q.includes('cuantos') || q.includes('estado general')) {
+          replyText = `Actualmente hay ${totalProjectsCount} pendientes visibles (${activeCount} activos y ${completedCount} completados), con un índice de salud del ${healthScore}%. Tenemos ${onTimeCount} en tiempo, ${delayedCount} demorados y ${stoppedCount} detenidos, además de ${events.length} reuniones programadas.`;
+        } else if (q.includes('demorado') || q.includes('atrasado') || q.includes('retraso')) {
+          matchedProjects = visibleProjects.filter(p => p.status === 'demorado');
+          replyText = matchedProjects.length > 0
+            ? `Encontré ${matchedProjects.length} pendiente(s) en estado demorado:`
+            : 'No hay pendientes demorados en este momento.';
+        } else if (q.includes('detenido') || q.includes('bloqueado') || q.includes('parado')) {
+          matchedProjects = visibleProjects.filter(p => p.status === 'detenido');
+          replyText = matchedProjects.length > 0
+            ? `Encontré ${matchedProjects.length} pendiente(s) detenido(s):`
+            : 'No hay pendientes detenidos en este momento.';
+        } else if (q.includes('completado') || q.includes('terminado') || q.includes('100%')) {
+          matchedProjects = visibleProjects.filter(p => p.status === 'completado' || Number(p.percentage) === 100);
+          replyText = matchedProjects.length > 0
+            ? `Hay ${matchedProjects.length} pendiente(s) completado(s):`
+            : 'Aún no hay pendientes completados.';
+        } else if (q.includes('reunion') || q.includes('evento') || q.includes('agenda') || q.includes('calendario')) {
+          matchedEvents = sortedEvents;
+          replyText = matchedEvents.length > 0
+            ? `Hay ${matchedEvents.length} reunión(es) o alerta(s) en agenda:`
+            : 'No hay reuniones programadas en el calendario.';
+        } else if (q.includes('sitio') || q.includes('ocv') || q.includes('infraestructura') || q.includes('servidor') || q.includes('enlace') || q.includes('url')) {
+          matchedSites = infrastructure;
+          replyText = matchedSites.length > 0
+            ? `Se monitorean ${matchedSites.length} sitio(s) de infraestructura OCV:`
+            : 'No hay sitios de infraestructura cargados.';
+        } else {
+          // Búsqueda general por palabras clave en pendientes, bitácoras, reuniones y sitios
+          const stopWords = ['buscar', 'busca', 'info', 'informacion', 'sobre', 'de', 'la', 'el', 'los', 'las', 'un', 'una', 'que', 'hay', 'dime', 'muestra', 'ver', 'donde', 'esta'];
+          const terms = q.split(/\s+/).filter(w => w.length > 1 && !stopWords.includes(w));
+          const searchTokens = terms.length > 0 ? terms : [q];
+
+          matchedProjects = visibleProjects.filter(p => {
+            const updatesTxt = (p.updates || []).map(u => u.text).join(' ');
+            const haystack = normalizeText(`${p.id} ${p.title} ${p.notes} ${p.createdBy} ${p.status} ${updatesTxt}`);
+            return searchTokens.every(t => haystack.includes(t));
+          });
+
+          matchedEvents = sortedEvents.filter(ev => {
+            const haystack = normalizeText(`${ev.title} ${ev.date} ${ev.time}`);
+            return searchTokens.every(t => haystack.includes(t));
+          });
+
+          matchedSites = infrastructure.filter(site => {
+            const haystack = normalizeText(`${site.name} ${site.url} ${site.status}`);
+            return searchTokens.every(t => haystack.includes(t));
+          });
+
+          const totalHits = matchedProjects.length + matchedEvents.length + matchedSites.length;
+          if (totalHits > 0) {
+            replyText = `Encontré ${totalHits} coincidencia(s) para "${cleanRaw}":`;
+            if (matchedProjects.length > 0) filterKeyword = cleanRaw;
+          } else {
+            replyText = `No encontré coincidencias exactas para "${cleanRaw}". Intenta con otra palabra clave o selecciona una consulta rápida.`;
+          }
+        }
+
+        setAssistantMessages(prev => [
+          ...prev,
+          { sender: 'user', text: cleanRaw },
+          {
+            sender: 'bot',
+            text: replyText,
+            projects: matchedProjects.slice(0, 6),
+            events: matchedEvents.slice(0, 5),
+            sites: matchedSites.slice(0, 5),
+            filterKeyword
+          }
+        ]);
+        setAssistantQuery('');
+      };
+
+      const handleAssistantSubmit = (e) => {
+        e.preventDefault();
+        processAssistantQuery(assistantQuery);
+      };
 
       const todayReal = new Date();
       const todayYear = todayReal.getFullYear();
@@ -589,7 +656,7 @@
       ];
 
       const isOwnerOrAdmin = currentUser && (
-        !editId || (editOwner && editOwner.toLowerCase() === currentUser.username.toLowerCase())
+        currentUser.role === 'admin' || !editId || (editOwner && editOwner.toLowerCase() === currentUser.username.toLowerCase())
       );
 
       const kanbanColumns = [
@@ -597,6 +664,13 @@
         { key: 'demorado', title: 'Demorado', meta: statusMeta['demorado'] },
         { key: 'detenido', title: 'Detenido', meta: statusMeta['detenido'] },
         { key: 'completado', title: 'Completado', meta: statusMeta['completado'] }
+      ];
+
+      const quickAssistantPrompts = [
+        { label: 'Resumen general', query: 'Resumen general' },
+        { label: 'Demorados', query: 'Pendientes demorados' },
+        { label: 'Reuniones', query: 'Reuniones programadas' },
+        { label: 'Sitios OCV', query: 'Sitios OCV' }
       ];
 
       return (
@@ -658,10 +732,10 @@
                     <span className={"text-[10px] font-medium " + muted}>Conectando con Google Drive…</span>
                   )}
                   {syncState === 'ok' && (
-                    <span className={"text-[10px] font-medium " + muted}>Sincronizado · última lectura {lastSyncText} · {projects.length} pendientes visibles para ti</span>
+                    <span className={"text-[10px] font-medium " + muted}>Sincronizado · última lectura {lastSyncText}</span>
                   )}
                   {syncState === 'error' && (
-                    <span className="text-[10px] font-medium text-rose-600 truncate" title={syncError}>Sin conexión con Google Sheets · {syncError}</span>
+                    <span className="text-[10px] font-medium text-rose-600">Sin conexión con Google Sheets</span>
                   )}
                 </div>
               </div>
@@ -713,7 +787,7 @@
             </div>
           </header>
 
-          <main className="max-w-[1360px] mx-auto px-4 md:px-7 pt-5 pb-14">
+          <main className="max-w-[1360px] mx-auto px-4 md:px-7 pt-5 pb-24">
 
             {/* INDICADORES */}
             <section className={"grid grid-cols-2 lg:grid-cols-4 gap-px mb-4 rounded border overflow-hidden anim-fade " + (darkMode ? "bg-slate-800 border-slate-800" : "bg-slate-200 border-slate-200")}>
@@ -966,23 +1040,6 @@
                     <div className={"rounded border p-4 mb-5 " + inset}>
                       <h3 className={"text-[10px] font-semibold uppercase tracking-[0.1em] mb-3 " + muted}>Programar reunión o alerta</h3>
                       <form onSubmit={handleSaveEvent} className="grid grid-cols-1 md:grid-cols-4 gap-3">
-                        <div className="md:col-span-4 flex items-center gap-2">
-                          <span className={labelCls + " mb-0"}>Tipo</span>
-                          {[{ k: 'reunion', l: '👥 Reunión' }, { k: 'alerta', l: '⏰ Alerta' }].map(t => (
-                            <button
-                              key={t.k}
-                              type="button"
-                              onClick={() => setEventType(t.k)}
-                              className={"text-[11px] px-3 py-1.5 rounded border font-medium transition " + (
-                                eventType === t.k
-                                  ? (darkMode ? "bg-slate-100 text-slate-900 border-slate-100" : "bg-[#1E293B] text-white border-[#1E293B]")
-                                  : (darkMode ? "bg-transparent text-slate-300 border-slate-700 hover:bg-slate-800" : "bg-white text-slate-600 border-slate-300 hover:bg-slate-50")
-                              )}
-                            >
-                              {t.l}
-                            </button>
-                          ))}
-                        </div>
                         <div className="md:col-span-2">
                           <label className={labelCls}>Título</label>
                           <input type="text" required value={eventTitle} onChange={e => setEventTitle(e.target.value)} placeholder="Ej. Reunión OCV" className={inputCls} />
@@ -992,81 +1049,14 @@
                           <input type="date" required value={eventDate} onChange={e => setEventDate(e.target.value)} className={inputCls} />
                         </div>
                         <div>
-                          <label className={labelCls}>{eventType === 'alerta' ? 'Hora límite' : 'Hora de inicio'}</label>
+                          <label className={labelCls}>Hora</label>
                           <input
                             type="time"
-                            required value={eventTime}
+                            value={eventTime}
                             onChange={e => setEventTime(e.target.value)}
                             className={inputCls}
                           />
                         </div>
-                        {eventType === 'reunion' ? (
-                          <div className="md:col-span-2">
-                            <label className={labelCls}>Hora de fin</label>
-                            <input type="time" required value={eventEndTime} onChange={e => setEventEndTime(e.target.value)} className={inputCls} />
-                          </div>
-                        ) : (
-                          <div className="md:col-span-2">
-                            <label className={labelCls}>Repetir el aviso cada</label>
-                            <select value={eventRepeat} onChange={e => setEventRepeat(Number(e.target.value))} className={inputCls}>
-                              <option value={1}>1 hora</option>
-                              <option value={6}>6 horas</option>
-                              <option value={12}>12 horas</option>
-                              <option value={24}>24 horas</option>
-                            </select>
-                            <p className={"text-[10px] mt-1 " + faint}>Se avisa hasta la hora límite, con un último aviso 30 min antes.</p>
-                          </div>
-                        )}
-
-                        <div className="md:col-span-2 flex items-center justify-between rounded border p-2.5 bg-slate-800/40 border-slate-700">
-                          <div>
-                            <p className={"text-[11px] font-semibold uppercase tracking-[0.08em] " + heading}>Visibilidad</p>
-                            <p className={"text-[10px] " + faint}>
-                              {eventPublic
-                                ? "🌐 Público: lo ve todo usuario con sesión."
-                                : "🔒 Privado: solo tú y los notificados."}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setEventPublic(!eventPublic)}
-                            className={"px-3 py-1.5 rounded border text-[10px] font-semibold uppercase tracking-[0.08em] transition shrink-0 " + (
-                              eventPublic
-                                ? "bg-emerald-950/60 border-emerald-700 text-emerald-300 hover:bg-emerald-900/60"
-                                : "bg-amber-950/60 border-amber-700 text-amber-300 hover:bg-amber-900/60"
-                            )}
-                          >
-                            {eventPublic ? "🌐 Público" : "🔒 Privado"}
-                          </button>
-                        </div>
-
-                        <div className="md:col-span-4">
-                          <label className={labelCls}>Notificar por correo a (tú recibes copia siempre)</label>
-                          <div className="flex flex-wrap gap-2">
-                            {users.filter(u => !currentUser || u.username.toLowerCase() !== currentUser.username.toLowerCase()).map(u => {
-                              const on = eventRecipients.includes(u.username);
-                              return (
-                                <button
-                                  key={u.username}
-                                  type="button"
-                                  onClick={() => setEventRecipients(on ? eventRecipients.filter(x => x !== u.username) : [...eventRecipients, u.username])}
-                                  title={u.hasEmail ? '' : 'Este usuario no tiene correo registrado'}
-                                  className={"text-[11px] px-2.5 py-1.5 rounded border font-medium transition " + (
-                                    on
-                                      ? (darkMode ? "bg-emerald-950/60 border-emerald-700 text-emerald-300" : "bg-emerald-50 border-emerald-500 text-emerald-800")
-                                      : (darkMode ? "bg-transparent text-slate-300 border-slate-700 hover:bg-slate-800" : "bg-white text-slate-600 border-slate-300 hover:bg-slate-50")
-                                  )}
-                                >
-                                  {on ? '✓ ' : ''}{u.name}{u.hasEmail ? '' : ' (sin correo)'}
-                                </button>
-                              );
-                            })}
-                            {users.length <= 1 && (
-                              <span className={"text-[11px] italic " + faint}>No hay otros usuarios registrados.</span>
-                            )}
-                          </div>
-                        </div>
-
                         <div className="md:col-span-4 flex justify-end">
                           <button
                             type="submit"
@@ -1075,34 +1065,10 @@
                               darkMode ? "bg-slate-800 border-slate-700 text-slate-100 hover:bg-slate-700" : "bg-white border-slate-300 text-slate-700 hover:bg-slate-50"
                             )}
                           >
-                            {eventType === 'alerta' ? 'Añadir alerta' : 'Añadir reunión'}
+                            Añadir reunión
                           </button>
                         </div>
                       </form>
-                    </div>
-
-                    {/* MENÚ DESPLEGABLE DE PENDIENTES (arriba del formulario para acceso rápido) */}
-                    <div className={"rounded border p-4 mb-5 " + inset}>
-                      <label className={labelCls}>Seleccionar pendiente para editar, cambiar visibilidad o actualizar bitácora</label>
-                      <select
-                        value={editId || ''}
-                        onChange={(e) => {
-                          const selected = visibleProjects.find(p => String(p.id) === e.target.value);
-                          if (selected) handleEditClick(selected);
-                          else resetForm();
-                        }}
-                        className={inputCls}
-                      >
-                        <option value="">-- Seleccionar pendiente de la lista ({visibleProjects.length} disponibles) --</option>
-                        {visibleProjects.map(p => {
-                          const isMine = currentUser && (p.createdBy || 'admin').toLowerCase() === currentUser.username.toLowerCase();
-                          return (
-                            <option key={p.id} value={p.id}>
-                              N.º {p.id} · {p.title} ({metaOf(p.status).label}) {p.isPublic ? '🌐 [Público]' : '🔒 [Privado]'} {isMine ? '★ [Mío]' : `[Creado por: ${p.createdBy || 'admin'}]`}
-                            </option>
-                          );
-                        })}
-                      </select>
                     </div>
 
                     {/* PROYECTO */}
@@ -1113,7 +1079,7 @@
                         </h2>
                         {editId && !isOwnerOrAdmin && (
                           <p className="text-[10px] font-medium text-amber-600 mt-0.5">
-                            🌐 Pendiente público de {editOwner}. Solo su creador puede modificarlo (solo lectura).
+                            🔒 Pendiente creado por {editOwner}. Solo puedes agregar actualizaciones a la bitácora.
                           </p>
                         )}
                       </div>
@@ -1212,7 +1178,7 @@
 
                       <div className="md:col-span-2">
                         <label className={labelCls}>Carpeta de Drive (URL)</label>
-                        <input type="url" disabled={!isOwnerOrAdmin} value={driveUrl} onChange={e => setDriveUrl(e.target.value)} placeholder="Déjalo vacío y la carpeta se crea automáticamente en Drive" className={inputCls} />
+                        <input type="url" disabled={!isOwnerOrAdmin} value={driveUrl} onChange={e => setDriveUrl(e.target.value)} placeholder="https://drive.google.com/…" className={inputCls} />
                       </div>
                       <div className="md:col-span-2">
                         <label className={labelCls}>Notas</label>
@@ -1268,10 +1234,36 @@
                             darkMode ? "bg-slate-100 text-slate-900 hover:bg-white" : "bg-[#1E293B] text-white hover:bg-slate-800"
                           )}
                         >
-                          {editId ? (isOwnerOrAdmin ? 'Guardar cambios' : 'Solo lectura') : 'Anexar pendiente'}
+                          {editId ? (isOwnerOrAdmin ? 'Guardar cambios' : 'Anexar actualización') : 'Anexar pendiente'}
                         </button>
                       </div>
                     </form>
+
+                    {/* MENÚ DESPLEGABLE DE PENDIENTES */}
+                    {visibleProjects.length > 0 && (
+                      <div className={"mt-5 pt-4 border-t " + (darkMode ? "border-slate-800" : "border-slate-200")}>
+                        <label className={labelCls}>Seleccionar pendiente para editar o actualizar bitácora</label>
+                        <select
+                          value={editId || ''}
+                          onChange={(e) => {
+                            const selected = visibleProjects.find(p => String(p.id) === e.target.value);
+                            if (selected) handleEditClick(selected);
+                            else resetForm();
+                          }}
+                          className={inputCls}
+                        >
+                          <option value="">-- Seleccionar pendiente de la lista ({visibleProjects.length} disponibles) --</option>
+                          {visibleProjects.map(p => {
+                            const isMine = currentUser && (p.createdBy || 'admin').toLowerCase() === currentUser.username.toLowerCase();
+                            return (
+                              <option key={p.id} value={p.id}>
+                                N.º {p.id} · {p.title} ({metaOf(p.status).label}) {p.isPublic ? '🌐 [Público]' : '🔒 [Privado]'} {isMine ? '★ [Mío]' : `[Creado por: ${p.createdBy || 'admin'}]`}
+                              </option>
+                            );
+                          })}
+                        </select>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>
@@ -1355,13 +1347,13 @@
                     {sortedEvents.length === 0 ? (
                       <p className={"text-[11px] italic " + faint}>Sin eventos programados.</p>
                     ) : sortedEvents.map(ev => {
-                      const canDeleteEv = currentUser && (ev.createdBy || 'admin').toLowerCase() === currentUser.username.toLowerCase();
+                      const canDeleteEv = currentUser && (currentUser.role === 'admin' || (ev.createdBy || 'admin').toLowerCase() === currentUser.username.toLowerCase());
                       return (
                         <div key={ev.id} className={"rounded border px-2.5 py-2 flex items-start justify-between gap-2 " + inset}>
                           <div className="min-w-0">
                             <p className={"text-[12px] font-medium leading-snug truncate " + heading}>{ev.title}</p>
                             <p className={"text-[10px] tabular mt-0.5 " + faint}>
-                              {ev.type === 'alerta' ? '⏰ ' : '👥 '}{ev.date}{ev.time ? ' · ' + ev.time : ''}{ev.endTime ? ' – ' + ev.endTime : ''}{ev.type === 'alerta' && ev.repeatHours ? ' · cada ' + ev.repeatHours + ' h' : ''} {ev.isPublic ? '🌐' : '🔒'}
+                              {ev.date}{ev.time ? ' · ' + ev.time : ''}
                             </p>
                           </div>
                           {canDeleteEv && (
@@ -1432,11 +1424,7 @@
                   {sortedAndFilteredProjects.length === 0 ? (
                     <div className={"rounded border border-dashed py-10 text-center " + (darkMode ? "border-slate-700" : "border-slate-300")}>
                       <p className={"text-[11px] font-medium uppercase tracking-[0.08em] " + muted}>Sin pendientes que coincidan</p>
-                      <p className={"text-[11px] mt-1 " + faint}>
-                        {projects.length > 0 && totalProjectsCount === 0
-                          ? "Hay " + projects.length + " pendientes en la hoja, pero son privados. Inicia sesión para verlos."
-                          : "Ajusta el filtro de estado o la búsqueda."}
-                      </p>
+                      <p className={"text-[11px] mt-1 " + faint}>Ajusta el filtro de estado o la búsqueda.</p>
                     </div>
                   ) : viewMode === 'lista' ? (
                     /* VISTA LISTA */
@@ -1570,6 +1558,226 @@
               </div>
             </div>
           </main>
+
+          {/* AVATAR FLOTANTE INFERIOR DERECHA · ASISTENTE Y BUSCADOR DE PÁGINA */}
+          <div className="fixed bottom-5 right-5 z-50 flex flex-col items-end no-print">
+
+            {/* VENTANA DESPLEGABLE DE CONSULTA Y BÚSQUEDA */}
+            {isAssistantOpen && (
+              <div
+                className={"mb-3 w-[calc(100vw-2.5rem)] sm:w-96 rounded border shadow-2xl overflow-hidden anim-fade " + (
+                  darkMode ? "bg-slate-900 border-slate-700 text-slate-100" : "bg-white border-slate-300 text-slate-900"
+                )}
+              >
+                {/* Cabecera del asistente */}
+                <div className={"px-4 py-3 border-b flex items-center justify-between gap-2 " + (
+                  darkMode ? "bg-slate-800/90 border-slate-700" : "bg-[#1E293B] border-slate-800 text-white"
+                )}>
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <div className="w-8 h-8 rounded-full bg-white flex items-center justify-center overflow-hidden shrink-0 border border-white/20">
+                      {!avatarImgError ? (
+                        <img
+                          src="avatar-nuevo-león-animado.svg"
+                          alt="Avatar Nuevo León"
+                          className="w-full h-full object-contain"
+                          onError={() => setAvatarImgError(true)}
+                        />
+                      ) : (
+                        <span className="text-slate-900 text-xs font-bold">NL</span>
+                      )}
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-[11px] font-semibold uppercase tracking-[0.1em] text-white truncate">
+                        Asistente Turismo 360
+                      </p>
+                      <p className="text-[9px] text-slate-300 truncate">
+                        Consulta de información y búsqueda rápida
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => setIsAssistantOpen(false)}
+                    className="text-[10px] font-semibold uppercase tracking-[0.08em] text-slate-300 hover:text-white px-1.5 py-1"
+                    aria-label="Cerrar asistente"
+                  >
+                    Cerrar
+                  </button>
+                </div>
+
+                {/* Historial de mensajes */}
+                <div className={"p-3.5 max-h-72 overflow-y-auto space-y-3 " + (darkMode ? "bg-slate-900" : "bg-slate-50/70")}>
+                  {assistantMessages.map((msg, idx) => (
+                    <div key={idx} className={"flex flex-col " + (msg.sender === 'user' ? "items-end" : "items-start")}>
+                      <div
+                        className={"max-w-[88%] rounded px-3 py-2 text-[12px] leading-relaxed " + (
+                          msg.sender === 'user'
+                            ? (darkMode ? "bg-slate-100 text-slate-900 font-medium" : "bg-[#1E293B] text-white")
+                            : (darkMode ? "bg-slate-800 border border-slate-700 text-slate-200" : "bg-white border border-slate-200 text-slate-800")
+                        )}
+                      >
+                        <p>{msg.text}</p>
+
+                        {/* Resultados: Pendientes */}
+                        {msg.projects && msg.projects.length > 0 && (
+                          <div className="mt-2 space-y-1.5">
+                            {msg.projects.map(p => (
+                              <button
+                                key={p.id}
+                                onClick={() => setSelectedProject(p)}
+                                className={"w-full text-left rounded border px-2.5 py-1.5 transition flex items-center justify-between gap-2 " + (
+                                  darkMode ? "bg-slate-900/80 border-slate-700 hover:border-slate-500" : "bg-slate-50 border-slate-200 hover:bg-slate-100"
+                                )}
+                              >
+                                <span className="text-[11px] font-medium truncate">
+                                  N.º {p.id} · {p.title}
+                                </span>
+                                <span className="text-[10px] font-bold tabular shrink-0">
+                                  {p.percentage}%
+                                </span>
+                              </button>
+                            ))}
+                            {msg.filterKeyword && (
+                              <button
+                                onClick={() => {
+                                  setSearchTerm(msg.filterKeyword);
+                                  setStatusFilter('todos');
+                                }}
+                                className={"mt-1 w-full text-center text-[10px] font-semibold uppercase tracking-[0.06em] py-1 rounded border transition " + (
+                                  darkMode ? "border-slate-600 text-slate-200 hover:bg-slate-700" : "border-slate-300 text-slate-700 hover:bg-slate-100"
+                                )}
+                              >
+                                Aplicar "{msg.filterKeyword}" al tablero
+                              </button>
+                            )}
+                          </div>
+                        )}
+
+                        {/* Resultados: Reuniones */}
+                        {msg.events && msg.events.length > 0 && (
+                          <div className="mt-2 space-y-1">
+                            {msg.events.map(ev => (
+                              <div
+                                key={ev.id}
+                                className={"rounded border px-2.5 py-1.5 text-[11px] " + (
+                                  darkMode ? "bg-slate-900/80 border-slate-700" : "bg-slate-50 border-slate-200"
+                                )}
+                              >
+                                <p className="font-medium truncate">{ev.title}</p>
+                                <p className={"text-[10px] tabular " + faint}>{ev.date} · {ev.time}</p>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {/* Resultados: Sitios OCV */}
+                        {msg.sites && msg.sites.length > 0 && (
+                          <div className="mt-2 space-y-1">
+                            {msg.sites.map((s, sIdx) => (
+                              <a
+                                key={sIdx}
+                                href={s.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className={"block rounded border px-2.5 py-1.5 text-[11px] transition " + (
+                                  darkMode ? "bg-slate-900/80 border-slate-700 hover:border-slate-500" : "bg-slate-50 border-slate-200 hover:bg-slate-100"
+                                )}
+                              >
+                                <span className="font-medium">{s.name}</span>
+                                <span className={"ml-1.5 text-[9px] uppercase " + (s.status === 'En línea' ? 'text-emerald-500' : 'text-rose-500')}>
+                                  ({s.status})
+                                </span>
+                              </a>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  <div ref={chatBottomRef}></div>
+                </div>
+
+                {/* Consultas rápidas */}
+                <div className={"px-3 py-2 border-t flex items-center gap-1.5 overflow-x-auto " + (
+                  darkMode ? "bg-slate-900 border-slate-800" : "bg-white border-slate-200"
+                )}>
+                  {quickAssistantPrompts.map((qp, qIdx) => (
+                    <button
+                      key={qIdx}
+                      type="button"
+                      onClick={() => processAssistantQuery(qp.query)}
+                      className={"shrink-0 text-[10px] font-medium px-2 py-1 rounded border transition " + (
+                        darkMode ? "bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700" : "bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100"
+                      )}
+                    >
+                      {qp.label}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Campo de entrada */}
+                <form
+                  onSubmit={handleAssistantSubmit}
+                  className={"p-2.5 border-t flex items-center gap-2 " + (
+                    darkMode ? "bg-slate-900 border-slate-800" : "bg-white border-slate-200"
+                  )}
+                >
+                  <input
+                    type="text"
+                    value={assistantQuery}
+                    onChange={e => setAssistantQuery(e.target.value)}
+                    placeholder="Buscar o pedir información…"
+                    className={inputCls + " py-1.5 text-[12px]"}
+                  />
+                  <button
+                    type="submit"
+                    className={"px-3 py-1.5 rounded text-[10px] font-semibold uppercase tracking-[0.08em] shrink-0 transition " + (
+                      darkMode ? "bg-slate-100 text-slate-900 hover:bg-white" : "bg-[#1E293B] text-white hover:bg-slate-800"
+                    )}
+                  >
+                    Buscar
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {/* BOTÓN CIRCULAR DEL AVATAR ANIMADO */}
+            <button
+              type="button"
+              onClick={() => setIsAssistantOpen(!isAssistantOpen)}
+              aria-label="Abrir asistente y buscador de Turismo 360"
+              title="Pedir información o buscar en la página"
+              className="group relative flex items-center gap-2.5 focus:outline-none"
+            >
+              {!isAssistantOpen && (
+                <span
+                  className={"hidden sm:inline-block rounded border px-3 py-1.5 text-[11px] font-medium shadow-md transition-opacity " + (
+                    darkMode ? "bg-slate-900 border-slate-700 text-slate-100" : "bg-white border-slate-300 text-slate-800"
+                  )}
+                >
+                  ¿Buscas algo en la página?
+                </span>
+              )}
+              <div
+                className={"relative w-16 h-16 rounded-full shadow-xl border-2 flex items-center justify-center overflow-hidden transition-transform duration-200 group-hover:scale-105 " + (
+                  darkMode ? "bg-slate-800 border-slate-600" : "bg-white border-slate-300"
+                )}
+              >
+                {!avatarImgError ? (
+                  <img
+                    src="avatar-nuevo-león-animado.svg"
+                    alt="Asistente Nuevo León"
+                    className="w-full h-full object-contain p-1"
+                    onError={() => setAvatarImgError(true)}
+                  />
+                ) : (
+                  <svg className={"w-7 h-7 " + (darkMode ? "text-slate-200" : "text-slate-700")} fill="none" stroke="currentColor" strokeWidth="1.8" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-4.35-4.35m0 0A7.5 7.5 0 103.5 10.5a7.5 7.5 0 0013.15 6.15z" />
+                  </svg>
+                )}
+                <span className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-emerald-500 ring-2 ring-white dark:ring-slate-900"></span>
+              </div>
+            </button>
+          </div>
 
           {/* MODAL DETALLE */}
           {selectedProject && (
